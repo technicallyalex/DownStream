@@ -1,0 +1,7 @@
+dist/
+.test-work/
+
+# Local design mockups and reference media. Build inputs are tracked.
+/design/*
+!/design/downstream-glass-amber.png
+!/design/downstream-glass-graphite.png

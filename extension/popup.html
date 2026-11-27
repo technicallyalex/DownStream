@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DownStream</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="detection.js" defer></script>
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <div id="download-view">
+    <main>
+      <h1 class="sr-only">DownStream</h1>
+      <section aria-labelledby="source-heading">
+        <div class="row"><h2 id="source-heading">Video</h2><button id="refresh" class="quiet" type="button">Rescan tab</button></div>
+        <ul id="sources" aria-label="Video sources"></ul>
+        <p id="source-status" class="hint" role="status">Looking for video…</p>
+        <p class="hint" id="scan-note" role="status"></p>
+        <div class="video-actions">
+          <button id="download" class="primary" type="button" disabled>Download video</button>
+          <button id="options" class="secondary" type="button" aria-expanded="false" aria-controls="options-panel" disabled>Options</button>
+        </div>
+        <section id="options-panel" aria-label="Download options" hidden>
+          <div class="option-field">
+            <label for="preset">Presets</label>
+            <select id="preset" disabled></select>
+          </div>
+          <div class="option-field">
+            <div class="row"><label for="format">Formats</label><button id="probe" class="quiet" type="button" disabled>Check formats</button></div>
+            <div id="format-control" aria-busy="false">
+              <select id="format" aria-describedby="format-status" disabled></select>
+            </div>
+            <span id="format-loading" class="sr-only" role="status"></span>
+            <p id="format-status" class="hint" role="status" hidden></p>
+          </div>
+        </section>
+        <p id="message" class="message" role="status" hidden></p>
+      </section>
+      <section class="downloads" aria-labelledby="queue-heading">
+        <div class="row"><h2 id="queue-heading">Downloads</h2><button id="folder" class="quiet" type="button" disabled>Open folder</button></div>
+        <p id="empty" class="sr-only">No downloads this session.</p>
+        <p id="download-message" class="message" role="status" data-error="true" hidden></p>
+        <ul id="queue"></ul>
+      </section>
+    </main>
+    <footer class="masthead panel-footer">
+      <img id="brand-logo" class="mark" src="icon-48.png" width="34" height="34" alt="">
+      <div><p class="brand-name">DownStream</p><p id="connection" class="connection" role="status">Connecting to Windows…</p></div>
+      <button id="settings" class="secondary settings-button" type="button" aria-controls="settings-view">Settings</button>
+    </footer>
+  </div>
+  <div id="settings-view" hidden>
+    <header class="masthead">
+      <button id="settings-back" class="secondary" type="button" aria-label="Back to downloads">Back</button>
+      <h1>Settings</h1>
+    </header>
+    <main class="settings-content">
+      <section class="settings-section" aria-labelledby="appearance-heading">
+        <h2 id="appearance-heading">Appearance</h2>
+        <div class="appearance-options" role="group" aria-labelledby="appearance-heading">
+          <button type="button" data-appearance="system" aria-pressed="true">System</button>
+          <button type="button" data-appearance="light" aria-pressed="false">Light</button>
+          <button type="button" data-appearance="dark" aria-pressed="false">Dark</button>
+        </div>
+      </section>
+      <section class="settings-section" aria-labelledby="detection-heading">
+        <div class="setting-row">
+          <div>
+            <h2 id="detection-heading">Stream detection</h2>
+            <p id="detection-description" class="hint">Find HLS and DASH streams served from other domains. Your browser may ask for site access.</p>
+          </div>
+          <button id="network" class="switch" type="button" role="switch" aria-labelledby="detection-heading" aria-describedby="detection-description" aria-checked="false"></button>
+        </div>
+        <p id="settings-message" class="message" role="status" hidden></p>
+      </section>
+      <section class="settings-section" aria-labelledby="cookies-heading">
+        <h2 id="cookies-heading">Browser cookies</h2>
+        <label class="cookie-option"><input id="use-cookies" type="checkbox" aria-describedby="cookie-description cookie-status" disabled> Use browser cookies on supported sites</label>
+        <p id="cookie-description" class="hint">Applies across sites. DownStream uses only the current HTTPS site's cookies when you check formats or download. New sites may need permission.</p>
+        <p id="cookie-status" class="hint" role="status" hidden></p>
+        <button id="allow-cookies" class="secondary" type="button" hidden>Allow on this site</button>
+      </section>
+      <section class="settings-section" aria-labelledby="download-folder-heading">
+        <h2 id="download-folder-heading">Download folder</h2>
+        <p id="settings-location" class="setting-location">Folder unavailable</p>
+        <button id="settings-folder" class="secondary" type="button" disabled>Open folder</button>
+      </section>
+      <section class="settings-section" aria-labelledby="updates-heading">
+        <h2 id="updates-heading">Updates</h2>
+        <label class="auto-update"><input id="auto-updates" type="checkbox" disabled> Check automatically</label>
+        <p id="update-status" class="hint" role="status">Connecting to the Windows companion…</p>
+        <div class="update-actions">
+          <button id="check-update" class="secondary" type="button" disabled>Check for updates</button>
+          <button id="install-update" class="secondary" type="button" hidden>Install update</button>
+          <button id="open-extensions" class="secondary" type="button" hidden>Open Extensions</button>
+        </div>
+        <ol id="reload-instructions" class="hint" hidden>
+          <li>Open Extensions. If needed, enter <code>chrome://extensions</code> in the address bar.</li>
+          <li>Turn on <strong>Developer mode</strong> if it’s off, then click <strong>Reload</strong> on the <strong>DownStream</strong> card.</li>
+          <li>Open DownStream again to use the updated version.</li>
+        </ol>
+      </section>
+      <div>
+        <section class="settings-section" aria-labelledby="about-heading">
+          <div class="row">
+            <h2 id="about-heading">About DownStream</h2>
+            <p id="version" class="hint"></p>
+          </div>
+        </section>
+        <details class="troubleshooting">
+          <summary>Troubleshooting</summary>
+          <div class="row companion-row">
+            <strong>Windows companion</strong>
+            <span id="settings-connection" class="connection" role="status">Connecting…</span>
+          </div>
+          <p class="hint">If the companion is offline, run <code>Install.ps1</code> from the root of the extracted DownStream Windows ZIP.</p>
+          <p id="installer-location" class="hint" hidden>Installer path
+            <button id="show-installer" type="button" title="Show installer in File Explorer"><code id="installer-path"></code></button>
+          </p>
+          <p id="installer-message" class="hint" role="status" hidden></p>
+          <p class="hint">After you enable stream detection, restart playback or reload the tab to find streams that already loaded.</p>
+          <p class="hint" id="extension-id"></p>
+        </details>
+      </div>
+    </main>
+  </div>
+</body>
+</html>
