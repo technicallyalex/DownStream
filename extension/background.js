@@ -207,8 +207,6 @@ async function mediaRequest(action, message) {
   const fields = { url: sourceUrl(message.url), title: message.title, choice: message.choice };
   if (!fields.url)
     throw new Error("Rescan the tab to select a video source.");
-  if (fields.choice === "local")
-    return local(action, fields);
   const cookies = await readSiteCookies(fields.url, message.tabId);
   if (!cookies.length)
     return local(action, fields);

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DownStream",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Send a video from the current tab to your local yt-dlp installation.",
   "permissions": ["activeTab", "scripting", "nativeMessaging", "storage", "webRequest", "alarms"],
   "optional_permissions": ["cookies"],

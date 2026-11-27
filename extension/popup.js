@@ -19,12 +19,14 @@ const qualityPresets = [
   ["480", "Up to 480p"],
   ["360", "Up to 360p"]
 ];
-const otherPresets = [
-  ["mp4", "MP4 · H.264 · Video + audio"],
-  ["audio", "Audio only"]
+const codecPresets = [
+  ["mp4", "H.264 + AAC · MP4"],
+  ["hevc", "H.265 / HEVC + audio · MKV"],
+  ["av1", "AV1 + audio · MKV"],
+  ["vp9", "VP9 + audio · MKV"]
 ];
 let hostOnline = false;
-let hasConfig = false;
+let advancedPresets = false;
 let downloadActions = false;
 let network = false;
 let formats = [];
@@ -94,7 +96,6 @@ function updateControls() {
     detail.textContent = selected ? format ?? "" : "";
     detail.hidden = !detail.textContent;
   }
-  const localConfig = selection.value === "local";
   const scope = cookieScope(selectedUrl, tabUrl);
   ui["use-cookies"].disabled = !hostOnline || !supportsCookies || checkingCookies;
   ui["use-cookies"].checked = browserCookies === true;
@@ -102,8 +103,7 @@ function updateControls() {
   ui["allow-cookies"].hidden = !(hostOnline && supportsCookies && scope && (browserCookies ?? legacyCookies) && !cookieAccess);
   ui["allow-cookies"].disabled = checkingCookies;
   const note = hostOnline && !supportsCookies ? "Update the Windows companion to use browser cookies."
-    : cookieNote || (localConfig ? "The selected yt-dlp config manages cookies for this download."
-      : browserCookies === undefined && legacyCookies ? "This site still uses your previous site-specific setting."
+    : cookieNote || (browserCookies === undefined && legacyCookies ? "This site still uses your previous site-specific setting."
       : browserCookies && !scope && tabUrl ? "Choose a source on the current HTTPS site to use its cookies."
       : browserCookies && scope && !cookieAccess ? "Allow access for " + scope.host + " to use its cookies."
       : "");
@@ -118,9 +118,6 @@ function updateControls() {
 
 function updatePresets() {
   const previous = ui.preset.value;
-  const presets = [...otherPresets];
-  if (hasConfig)
-    presets.push(["local", "Use my yt-dlp config"]);
   function group(label, items) {
     const options = document.createElement("optgroup");
     options.label = label;
@@ -129,8 +126,15 @@ function updatePresets() {
   }
   ui.preset.replaceChildren(
     new Option("Best available · Video + audio", "best"),
+    ...(advancedPresets ? [group("Video editing", [
+      ["edit-prores", "ProRes 422 · MOV · PCM audio if available"]
+    ])] : []),
     group("Quality presets", qualityPresets.map(([value, label]) => [value, label + " · Video + audio if available"])),
-    group("Other presets", presets)
+    group("Source codecs", advancedPresets ? codecPresets : [["mp4", "H.264 · MP4 · Video + audio"]]),
+    group("Audio only", [
+      ["audio", "Best available audio"],
+      ...(advancedPresets ? [["audio-wav", "WAV · PCM"], ["audio-mp3", "MP3"]] : [])
+    ])
   );
   if ([...ui.preset.options].some(option => option.value === previous))
     ui.preset.value = previous;
@@ -344,9 +348,7 @@ function authenticationHelp(error) {
   if (supportsCookies)
     return (sources.length > 1 ? "Choose Current page in the Video section. " : "") +
       "Check Browser cookies in Settings for this site's access. " + stream;
-  return hasConfig
-    ? 'Open Options and choose “Use my yt-dlp config” to try your configured browser session. ' + stream
-    : stream;
+  return stream;
 }
 
 function downloadMessage(text = "") {
@@ -723,7 +725,7 @@ updateFormats();
 scan();
 request("status").then(status => {
   hostOnline = true;
-  hasConfig = status.hasConfig;
+  advancedPresets = status.codecPresets === true && status.ffmpeg === true;
   downloadActions = status.downloadActions === true;
   supportsCookies = status.browserCookies === true;
   updateSupported = status.updateSupported === true;
@@ -739,7 +741,7 @@ request("status").then(status => {
   ui["installer-path"].textContent = status.installerPath ?? "";
   ui["installer-location"].hidden = !status.installerPath;
   if (!status.ffmpeg)
-    message("FFmpeg was not detected. Downloads that need merging or audio extraction may fail.", true);
+    message("FFmpeg was not detected. Run the installer to enable editing and additional codec presets.", true);
   renderJobs(status.jobs);
   updatePresets();
   refreshCookieStatus();

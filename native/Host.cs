@@ -125,7 +125,7 @@ internal static class Host
                 {
                     case "status":
                         Reply(id, new { folder, installerPath, hasConfig = File.Exists(config), ffmpeg = File.Exists(ffmpeg), browserCookies = true, downloadActions = true,
-                            updateSupported = true, updateFeed = Updater.GetFeed(),
+                            codecPresets = true, updateSupported = true, updateFeed = Updater.GetFeed(),
                             chromiumVersion = Updater.InstalledChromiumVersion(settings),
                             jobs = Jobs.Select(item => item.View()).ToArray() });
                         break;
@@ -165,6 +165,8 @@ internal static class Host
                             UseConfig = Read(request, "choice") == "local"
                         };
                         FormatSelector(job.Choice);
+                        if (job.Choice == "edit-prores" && !File.Exists(ffmpeg))
+                            throw new InvalidOperationException("The ProRes editing preset requires FFmpeg. Run the DownStream installer to set it up.");
                         if (job.UseConfig && !File.Exists(config))
                             throw new InvalidOperationException("The local yt-dlp config could not be found.");
                         if (job.UseConfig && request.ContainsKey("cookies"))
@@ -409,22 +411,23 @@ internal static class Host
     {
         var error = "";
         var state = "failed";
+        var editing = job.Choice == "edit-prores";
+        string staging = null;
         try
         {
             Directory.CreateDirectory(folder);
+            if (editing)
+                staging = Directory.CreateDirectory(Path.Combine(folder, ".ds-" + job.Id.Substring(0, 12))).FullName;
             var args = BaseArguments(job.UseConfig);
             args.AddRange(new[] { "--no-simulate", "--progress", "--newline", "--progress-delta", "1",
                 "--progress-template", "download:VD_PROGRESS %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
                 "--progress-template", "postprocess:VD_PROCESSING",
-                "--print", "after_move:VD_PATH %(filepath)j", "--paths", folder,
+                "--print", "after_move:VD_PATH %(filepath)j", "--paths", staging ?? folder,
                 "--output", OutputTemplate(job), "--no-overwrites", "--windows-filenames" });
             var selector = FormatSelector(job.Choice);
             if (selector != null)
                 args.AddRange(new[] { "--format", selector });
-            if (job.Choice == "mp4")
-                args.AddRange(new[] { "--merge-output-format", "mp4" });
-            if (job.Choice == "audio")
-                args.Add("--extract-audio");
+            ApplyPresetOutput(job.Choice, args);
             args.AddRange(new[] { "--", job.Url });
             var cookies = job.Cookies;
             job.Cookies = null;
@@ -435,7 +438,14 @@ internal static class Host
             if (job.Cancel.IsCancellationRequested)
                 state = "canceled";
             else if (code == 0 && job.Path != null && File.Exists(job.Path))
+            {
+                if (editing)
+                {
+                    var output = ConvertForEditing(job, staging);
+                    lock (Gate) job.Path = output;
+                }
                 state = "completed";
+            }
             else if (error.Length == 0)
                 error = "yt-dlp did not report a completed file.";
         }
@@ -443,16 +453,57 @@ internal static class Host
         catch (Exception ex) { error = ex.Message; }
         finally
         {
+            if (staging != null)
+                CleanEditingFiles(staging);
             lock (Gate)
             {
+                if (editing && state != "completed") job.Path = null;
                 job.State = state;
-                job.Error = state == "failed" ? Sanitize(error) : null;
+                job.Error = state == "failed" ? Sanitize(PresetError(job.Choice, error)) : null;
                 downloading = false;
                 Monitor.PulseAll(Gate);
                 Publish();
                 StartNext();
             }
         }
+    }
+
+    private static string ConvertForEditing(Job job, string staging)
+    {
+        string input = Path.GetFullPath(job.Path);
+        if (!String.Equals(Path.GetDirectoryName(input), staging, StringComparison.OrdinalIgnoreCase) ||
+                (File.GetAttributes(staging) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidOperationException("The editing source was saved outside its temporary folder.");
+
+        string output = Path.Combine(folder, Path.GetFileNameWithoutExtension(input) + " [ProRes 422].mov");
+        if (File.Exists(output)) return output;
+        string converted = Path.Combine(staging, "converted.mov");
+        var args = new List<string> { "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i", input,
+            "-map", "0:v:0", "-map", "0:a:0?", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "prores_ks",
+            "-profile:v", "2", "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s16le", converted };
+        var error = "";
+        HandleProgress(job, "VD_PROCESSING");
+        int code = Run(args, line => {}, line => {
+            if (error.Length == 0 && !String.IsNullOrWhiteSpace(line)) error = Sanitize(line);
+        },
+            Timeout.InfiniteTimeSpan, job.Cancel.Token, null, ffmpeg);
+        if (code != 0 || !File.Exists(converted))
+            throw new InvalidOperationException(error.Length > 0 ? error : "FFmpeg could not create the ProRes file.");
+        try { File.Move(converted, output); }
+        catch (IOException) { if (!File.Exists(output)) throw; }
+        return output;
+    }
+
+    private static void CleanEditingFiles(string staging)
+    {
+        try
+        {
+            if ((File.GetAttributes(staging) & FileAttributes.ReparsePoint) != 0) return;
+            foreach (string file in Directory.EnumerateFiles(staging)) File.Delete(file);
+            Directory.Delete(staging);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static void HandleProgress(Job job, string line)
@@ -522,7 +573,7 @@ internal static class Host
     }
 
     private static int Run(List<string> args, Action<string> stdout, Action<string> stderr,
-        TimeSpan limit, CancellationToken token, string cookies)
+        TimeSpan limit, CancellationToken token, string cookies, string executable = null)
     {
         using (var jar = SiteCookies.Create(cookies))
         using (var process = new Process())
@@ -532,13 +583,13 @@ internal static class Host
             Shutdown.Token.ThrowIfCancellationRequested();
             if (jar.Path != null)
                 args.InsertRange(0, new[] { "--cookies", jar.Path });
-            process.StartInfo = new ProcessStartInfo(downloader, string.Join(" ", args.Select(Quote))) {
+            process.StartInfo = new ProcessStartInfo(executable ?? downloader, string.Join(" ", args.Select(Quote))) {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
                 RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
                 WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory
             };
-            if (Path.IsPathRooted(cache))
+            if (executable == null && Path.IsPathRooted(cache))
             {
                 string denoCache = Path.Combine(cache, "deno");
                 Directory.CreateDirectory(denoCache);
@@ -590,8 +641,14 @@ internal static class Host
             case "360":
                 var limit = "[height<=" + choice + "]";
                 return "bv*" + limit + "+ba/b" + limit + "/bv*" + limit;
-            case "mp4": return "bv[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4][vcodec^=avc1]";
-            case "audio": return "ba/b";
+            case "edit-prores": return "bv*+ba/b/bv";
+            case "mp4": return CodecSelector("avc[13]|h264", "[acodec~='^(aac([.]|$)|mp4a[.]40([.]|$))']");
+            case "hevc": return CodecSelector("hevc|h265|hvc1|hev1");
+            case "av1": return CodecSelector("av01|av1");
+            case "vp9": return CodecSelector("vp09|vp9");
+            case "audio":
+            case "audio-wav":
+            case "audio-mp3": return "ba/b";
             case "local": return null;
         }
         var parts = choice.Split(':');
@@ -606,6 +663,53 @@ internal static class Host
             }
         }
         throw new InvalidOperationException("Unsupported format selection.");
+    }
+
+    private static string CodecSelector(string videoCodecs, string audioFilter = "")
+    {
+        var videoFilter = "[vcodec~='^(" + videoCodecs + ")([.]|$)']";
+        return "bv*" + videoFilter + "[acodec=none]+ba" + audioFilter + "/b" + videoFilter + audioFilter;
+    }
+
+    private static void ApplyPresetOutput(string choice, List<string> args)
+    {
+        switch (choice)
+        {
+            case "mp4":
+                args.AddRange(new[] { "--merge-output-format", "mp4", "--remux-video", "mp4" });
+                break;
+            case "hevc":
+            case "av1":
+            case "vp9":
+                args.AddRange(new[] { "--merge-output-format", "mkv", "--remux-video", "mkv" });
+                break;
+            case "edit-prores":
+                args.AddRange(new[] { "--merge-output-format", "mkv" });
+                break;
+            case "audio":
+                args.Add("--extract-audio");
+                break;
+            case "audio-wav":
+                args.AddRange(new[] { "--extract-audio", "--audio-format", "wav" });
+                break;
+            case "audio-mp3":
+                args.AddRange(new[] { "--extract-audio", "--audio-format", "mp3", "--audio-quality", "0" });
+                break;
+        }
+    }
+
+    private static string PresetError(string choice, string error)
+    {
+        if (error.IndexOf("Requested format is not available", StringComparison.OrdinalIgnoreCase) < 0)
+            return error;
+        switch (choice)
+        {
+            case "mp4": return "No H.264 video with AAC audio is listed for this source. Choose another preset or check formats.";
+            case "hevc": return "No H.265 video with audio is listed for this source. Choose another preset or check formats.";
+            case "av1": return "No AV1 video with audio is listed for this source. Choose another preset or check formats.";
+            case "vp9": return "No VP9 video with audio is listed for this source. Choose another preset or check formats.";
+            default: return error;
+        }
     }
 
     private static string VideoUrl(Dictionary<string, object> request)
