@@ -22,7 +22,7 @@ The **Source codecs** presets keep the original video codec. Choose H.264 with A
 
 ## Install on Windows
 
-1. On x64 Windows 10 or 11, extract `DownStream-Windows.zip`.
+1. On x64 Windows 10 or 11, get the Windows ZIP from [Releases](https://github.com/technicallyalex/DownStream/releases) or [build it from source](#build-from-source), then extract it.
 2. Open PowerShell in the extracted folder. Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -Browser Vivaldi`, or select `Chrome`, `Edge`, or `Firefox`. Omitting `-Browser` registers all supported browsers. The first run needs internet access to download yt-dlp, FFmpeg, FFprobe, and Deno into `%LOCALAPPDATA%\StreamDock\tools`. Setup works per user and leaves Windows PATH alone.
 3. In Vivaldi, Chrome, or Edge, open `vivaldi://extensions`, `chrome://extensions`, or `edge://extensions`, turn on **Developer mode**, select **Load unpacked**, and use the Chromium extension path printed by setup. A fresh install uses `%LOCALAPPDATA%\StreamDock\extensions\chromium`. In Firefox, open `about:debugging#/runtime/this-firefox`, select **Load Temporary Add-on**, and use the Firefox manifest path printed by setup. Firefox's temporary add-on must be loaded again after restarting Firefox. A signed build is needed for persistent installation on release Firefox.
 
@@ -71,7 +71,13 @@ To host updates, put `dist\DownStream-update.json` and the versioned ZIP at a lo
 
 The Chromium package embeds a public key for a stable unpacked ID. For a future store build, register the actual store-assigned ID using `Install.ps1 -ChromiumId <id>`. Review each store's permissions and media policies before submitting. The included package is a local developer build. The host and browser extensions are unsigned.
 
+[Release preparation guide](docs/releasing.md)
+
 - [Chrome Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
 - [Edge Native Messaging](https://learn.microsoft.com/en-us/microsoft-edge/extensions-chromium/developer-guide/native-messaging)
 - [Firefox Native Messaging](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging)
 - [yt-dlp documentation](https://github.com/yt-dlp/yt-dlp)
+
+## Licensing
+
+DownStream’s source is available for review on GitHub. A project license is pending. Setup obtains yt-dlp, FFmpeg, and Deno from their upstream publishers and saves their license files. [Third-party notices](THIRD_PARTY_NOTICES.md)

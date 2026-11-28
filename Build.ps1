@@ -13,6 +13,7 @@ foreach ($name in 'companion', 'chromium', 'firefox') {
 }
 
 $executable = Join-Path $dist 'companion\StreamDock.Host.exe'
+$archiveFiles = [ordered]@{ 'companion/StreamDock.Host.exe' = $executable }
 $compilerArgs = @('/nologo', '/target:exe', '/optimize+', '/platform:anycpu', '/reference:System.Web.Extensions.dll',
     '/reference:System.IO.Compression.dll', "/out:$executable")
 $compilerArgs += (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'native') -Filter '*.cs' -File).FullName
@@ -24,9 +25,13 @@ $source = Join-Path $PSScriptRoot 'extension'
 $encoding = New-Object Text.UTF8Encoding($false)
 foreach ($name in 'chromium', 'firefox') {
     $folder = Join-Path $dist $name
-    Get-ChildItem -LiteralPath $source -File |
-        Where-Object { $_.Name -ne 'manifest.json' -and ($name -eq 'chromium' -or $_.Name -notin 'theme.html', 'theme.js') } |
-        Copy-Item -Destination $folder -Force
+    $browserFiles = Get-ChildItem -LiteralPath $source -File |
+        Where-Object { $_.Name -ne 'manifest.json' -and ($name -eq 'chromium' -or $_.Name -notin 'theme.html', 'theme.js') }
+    foreach ($file in $browserFiles) {
+        $destination = Join-Path $folder $file.Name
+        Copy-Item -LiteralPath $file.FullName -Destination $destination -Force
+        $archiveFiles["$name/$($file.Name)"] = $destination
+    }
     $manifest = Get-Content -LiteralPath (Join-Path $source 'manifest.json') -Raw | ConvertFrom-Json
     if ($name -eq 'chromium') {
         $manifest | Add-Member -NotePropertyName key -NotePropertyValue 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApJIlNKX88txiY3ggwXcIDQ2nfHzfB3OGreIqB42QDBul6d8lQguqV0LAc0mCrTp+7+w1s9H888ciyUwnLRIB6TP473GcCn9auS/+ecwc3Y8xk/+3i991HXjO1FSe+kr0XbZ/JXCth88GfNjrLLBpk0QhXqagb060416agKkAnQZJEoj80DWsyfTNkzkwpSQmYimZQ0a8QckJNwCyM95C6vDgVL4AXmzUlqqb2y0XhB7y7WJiI1GTo7yHBgfw6fIsR1ToGxIaia0OyGEXpC3EYNkyIUdLwxYjJW303Tcp17t2WaHPVfQ36Xw1pyiyuqqKeD1mfHta9xyLZHjlWA69rwIDAQAB'
@@ -61,7 +66,9 @@ foreach ($name in 'chromium', 'firefox') {
                     $graphics.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
                     $graphics.CompositingMode = [Drawing.Drawing2D.CompositingMode]::SourceCopy
                     $graphics.DrawImage($artwork, 0, 0, $size, $size)
-                    $bitmap.Save((Join-Path $folder $iconName), [Drawing.Imaging.ImageFormat]::Png)
+                    $iconPath = Join-Path $folder $iconName
+                    $bitmap.Save($iconPath, [Drawing.Imaging.ImageFormat]::Png)
+                    $archiveFiles["$name/$iconName"] = $iconPath
                 } finally {
                     $graphics.Dispose()
                     $bitmap.Dispose()
@@ -78,20 +85,48 @@ foreach ($name in 'chromium', 'firefox') {
         $themeIcons = @(16, 32 | ForEach-Object { @{ size = $_; dark = "icon-amber-$_.png"; light = "icon-$_.png" } })
         $manifest.action | Add-Member -NotePropertyName theme_icons -NotePropertyValue $themeIcons
     }
-    [IO.File]::WriteAllText((Join-Path $folder 'manifest.json'), ($manifest | ConvertTo-Json -Depth 8), $encoding)
+    $manifestPath = Join-Path $folder 'manifest.json'
+    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 8), $encoding)
+    $archiveFiles["$name/manifest.json"] = $manifestPath
 }
 
 $setupFiles = @('Install.ps1', 'Uninstall.ps1', 'Setup.Common.ps1', 'Setup.Dependencies.ps1',
     'dependencies.json', 'README.md', 'THIRD_PARTY_NOTICES.md')
 foreach ($name in $setupFiles) {
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $dist -Force
+    $destination = Join-Path $dist $name
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $destination -Force
+    $archiveFiles[$name] = $destination
 }
+$screenshots = Join-Path $dist 'docs\screenshots'
+New-Item -ItemType Directory -Path $screenshots -Force | Out-Null
+foreach ($name in 'downstream-light.png', 'downstream-dark.png') {
+    $destination = Join-Path $screenshots $name
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "docs\screenshots\$name") -Destination $destination -Force
+    $archiveFiles["docs/screenshots/$name"] = $destination
+}
+$releaseGuide = Join-Path $dist 'docs\releasing.md'
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'docs\releasing.md') -Destination $releaseGuide -Force
+$archiveFiles['docs/releasing.md'] = $releaseGuide
 $version = (Get-Content -LiteralPath (Join-Path $source 'manifest.json') -Raw | ConvertFrom-Json).version
 $archiveName = "DownStream-$version-Windows.zip"
 $package = Join-Path $output $archiveName
-$entries = (@('companion', 'chromium', 'firefox') + $setupFiles) |
-    ForEach-Object { Join-Path $dist $_ }
-Compress-Archive -LiteralPath $entries -DestinationPath $package -Force
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$temporaryPackage = "$package.$([guid]::NewGuid()).tmp"
+try {
+    $zip = [IO.Compression.ZipFile]::Open($temporaryPackage, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($entry in $archiveFiles.GetEnumerator()) {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entry.Value, $entry.Key) | Out-Null
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    if ([IO.File]::Exists($package)) { [IO.File]::Replace($temporaryPackage, $package, "$temporaryPackage.bak") }
+    else { [IO.File]::Move($temporaryPackage, $package) }
+} finally {
+    [IO.File]::Delete($temporaryPackage)
+    [IO.File]::Delete("$temporaryPackage.bak")
+}
 Copy-Item -LiteralPath $package -Destination (Join-Path $output 'DownStream-Windows.zip') -Force
 $feed = @{
     product = 'DownStream'

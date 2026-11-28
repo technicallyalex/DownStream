@@ -76,7 +76,16 @@ function Get-ManagedTool([string] $Tools, $Dependency) {
             $files[$file] = (Get-FileHash -LiteralPath (Join-Path $stage $file) -Algorithm SHA256).Hash
         }
         Write-SetupJson (Join-Path $stage 'installed.json') @{ archiveHash = $Dependency.sha256; files = $files }
-        [IO.Directory]::Move($stage, $destination)
+        # Antivirus can briefly hold newly extracted binaries open on Windows.
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            try {
+                [IO.Directory]::Move($stage, $destination)
+                break
+            } catch [IO.IOException], [UnauthorizedAccessException] {
+                if ($attempt -eq 5) { throw }
+                Start-Sleep -Milliseconds (250 * $attempt)
+            }
+        }
         return $executable
     } finally {
         if (Test-Path -LiteralPath $stage) {
