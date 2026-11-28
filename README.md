@@ -4,6 +4,14 @@ DownStream is a browser extension that lets you download online videos in any co
 
 Pick the format you want, use a quality preset, or convert a video to ProRes for editing. You can also save just the audio as WAV or MP3.
 
+## Screenshots
+
+| Light mode | Dark mode |
+| :---: | :---: |
+| ![DownStream popup in Amber light mode showing video options and a completed download](docs/screenshots/downstream-light.png) | ![DownStream popup in Graphite dark mode showing video options and a completed download](docs/screenshots/downstream-dark.png) |
+
+Example thumbnail courtesy of NASA Johnson Space Center. [The Blue Marble](https://science.nasa.gov/resource/the-blue-marble/)
+
 ## Download a video
 
 1. Open DownStream and choose the video you want to save.
