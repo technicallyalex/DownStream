@@ -15,7 +15,7 @@ foreach ($name in 'companion', 'chromium', 'firefox') {
 $executable = Join-Path $dist 'companion\StreamDock.Host.exe'
 $archiveFiles = [ordered]@{ 'companion/StreamDock.Host.exe' = $executable }
 $compilerArgs = @('/nologo', '/target:exe', '/optimize+', '/platform:anycpu', '/reference:System.Web.Extensions.dll',
-    '/reference:System.IO.Compression.dll', "/out:$executable")
+    '/reference:System.IO.Compression.dll', '/reference:System.Net.Http.dll', "/out:$executable")
 $compilerArgs += (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'native') -Filter '*.cs' -File).FullName
 & $compiler @compilerArgs
 if ($LASTEXITCODE -ne 0) { throw 'The companion failed to compile.' }

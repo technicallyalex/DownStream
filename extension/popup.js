@@ -2,7 +2,7 @@
 
 const api = globalThis.browser ?? chrome;
 const ui = Object.fromEntries(["connection", "sources", "source-status", "scan-note", "refresh", "preset", "format", "probe",
-  "format-control", "format-loading", "format-status",
+  "format-control", "format-loading", "format-status", "video-actions",
   "download", "message", "folder", "queue", "empty", "download-message", "network", "extension-id",
   "options", "options-panel", "use-cookies", "cookie-status", "allow-cookies",
   "download-view", "settings-view", "settings", "settings-back", "settings-connection",
@@ -28,8 +28,10 @@ const codecPresets = [
 let hostOnline = false;
 let advancedPresets = false;
 let downloadActions = false;
+let originalDownloads = false;
 let network = false;
 let formats = [];
+let genericFormats = false;
 let sources = [];
 let selectedUrl = "";
 let scanning = false;
@@ -54,7 +56,8 @@ let pendingReload = "";
 async function request(action, fields = {}) {
   const response = await api.runtime.sendMessage({ ...fields, action });
   if (!response || response.error)
-    throw new Error(response?.error ?? "The extension could not reach its background process.");
+    throw Object.assign(new Error(response?.error ?? "The extension could not reach its background process."),
+      { failure: response?.failure });
   return response.value;
 }
 
@@ -76,6 +79,7 @@ function updateControls() {
   ui["settings-folder"].disabled = !hostOnline;
   ui["show-installer"].disabled = !hostOnline;
   ui.refresh.disabled = scanning;
+  ui["video-actions"].hidden = !sources.length;
   ui.options.disabled = !sources.length;
   ui.preset.disabled = !hostOnline || !sources.length || scanning;
   ui.format.disabled = ui.preset.disabled || probing || !formats.length;
@@ -86,6 +90,7 @@ function updateControls() {
   ui.download.disabled = ui.preset.disabled || starting;
   ui.probe.disabled = ui.preset.disabled || probing;
   const selection = ui.format.value ? ui.format : ui.preset;
+  ui.download.textContent = selection.value === "original" ? "Download file" : "Download video";
   const format = selection.selectedOptions[0]?.textContent;
   for (const card of ui.sources.children) {
     const selected = card.dataset.url === selectedUrl;
@@ -116,8 +121,9 @@ function updateControls() {
   ui.network.setAttribute("aria-checked", String(network));
 }
 
-function updatePresets() {
-  const previous = ui.preset.value;
+function updatePresets(reset = false) {
+  const previous = reset ? "" : ui.preset.value;
+  const original = originalDownloads && selectedSource()?.original;
   function group(label, items) {
     const options = document.createElement("optgroup");
     options.label = label;
@@ -125,6 +131,7 @@ function updatePresets() {
     return options;
   }
   ui.preset.replaceChildren(
+    ...(original ? [new Option("Original file · No conversion", "original")] : []),
     new Option("Best available · Video + audio", "best"),
     ...(advancedPresets ? [group("Video editing", [
       ["edit-prores", "ProRes 422 · MOV · PCM audio if available"]
@@ -216,6 +223,7 @@ function chooseSource(url) {
     return;
   selectedUrl = url;
   resetProbe();
+  updatePresets(true);
   message();
   refreshCookieStatus();
 }
@@ -284,7 +292,7 @@ function renderSources() {
     return card;
   });
   ui.sources.replaceChildren(...cards);
-  ui["source-status"].textContent = cards.length ? "" : "Open a video page in this tab.";
+  ui["source-status"].textContent = cards.length ? "" : "No video detected. Play a video and rescan the tab.";
   ui["source-status"].hidden = cards.length > 0;
 }
 
@@ -299,6 +307,20 @@ function selectedSource() {
   return sources.find(item => item.url === selectedUrl);
 }
 
+function applyScan(result, preferredUrl = selectedUrl) {
+  const oldUrl = selectedUrl;
+  const wasOriginal = selectedSource()?.original;
+  sources = result.candidates;
+  network = result.network;
+  selectedUrl = (sources.find(source => source.url === preferredUrl) ?? sources[0])?.url ?? "";
+  if (selectedUrl !== oldUrl)
+    resetProbe();
+  updatePresets(selectedUrl !== oldUrl || selectedSource()?.original !== wasOriginal);
+  if (!sources.length)
+    setOptionsOpen(false);
+  renderSources();
+}
+
 async function scan() {
   if (scanning)
     return;
@@ -309,18 +331,11 @@ async function scan() {
     tabId = tab?.id;
     tabUrl = tab?.url;
     const result = await request("scan", { tabId: tab?.id, pageUrl: tab?.url, title: tab?.title });
-    const oldUrl = selectedUrl;
-    sources = result.candidates;
-    network = result.network;
-    selectedUrl = (sources.find(source => source.url === oldUrl) ?? sources[0])?.url ?? "";
-    if (selectedUrl !== oldUrl)
-      resetProbe();
-    if (!sources.length)
-      setOptionsOpen(false);
-    renderSources();
+    applyScan(result);
     await refreshCookieStatus();
     ui["scan-note"].textContent = "";
   } catch (error) {
+    applyScan({ candidates: [], network });
     ui["source-status"].hidden = true;
     ui["scan-note"].textContent = error.message;
   } finally {
@@ -333,6 +348,7 @@ function resetProbe() {
   probeSequence++;
   probing = false;
   formats = [];
+  genericFormats = false;
   updateFormats();
   formatStatus();
 }
@@ -351,6 +367,16 @@ function authenticationHelp(error) {
   return stream;
 }
 
+function sourceFailureHelp(failure) {
+  if (failure === "fragment-unavailable")
+    return "A segment is missing. Restart playback if the refreshed download still fails.";
+  if (failure === "source-unavailable")
+    return "The source may have expired or been removed. Restart playback and rescan if refreshing doesn't help.";
+  if (failure === "media-undetected")
+    return "Start playback and rescan the tab so DownStream can look for the stream.";
+  return "";
+}
+
 function downloadMessage(text = "") {
   const note = ui["download-message"];
   note.textContent = text;
@@ -366,7 +392,22 @@ function jobAction(job, action, label) {
   button.onclick = async () => {
     button.disabled = true;
     downloadMessage();
-    try { await request(action, { jobId: job.id }); }
+    try {
+      const result = await request(action, { jobId: job.id });
+      if (action === "refresh-download" && result.formats) {
+        tabId = result.tabId;
+        tabUrl = result.pageUrl;
+        resetProbe();
+        applyScan(result, result.url);
+        formats = result.formats;
+        genericFormats = result.generic === true;
+        updateFormats();
+        setOptionsOpen(true);
+        formatStatus(formats.length ? "Formats refreshed. Choose a format to download." : "No formats are available for this source.");
+        await refreshCookieStatus();
+        ui.format.focus();
+      }
+    }
     catch (error) { downloadMessage(error.message); }
     finally { button.disabled = false; }
   };
@@ -408,6 +449,8 @@ function renderJob(job, expanded) {
   actions.className = "job-actions";
   if (running || job.state === "queued")
     actions.append(jobAction(job, "cancel", "Cancel"));
+  if (job.state === "failed" && sourceFailureHelp(job.failure))
+    actions.append(jobAction(job, "refresh-download", job.exactFormat ? "Refresh formats" : "Refresh source and retry"));
   if (complete && job.path && downloadActions) {
     if (job.playable)
       actions.append(jobAction(job, "play-download", "Play"));
@@ -435,7 +478,7 @@ function renderJob(job, expanded) {
     const error = document.createElement("p");
     error.textContent = job.error;
     details.append(summary, error);
-    const help = authenticationHelp(job.error);
+    const help = sourceFailureHelp(job.failure) || authenticationHelp(job.error);
     if (help) {
       const hint = document.createElement("p");
       hint.textContent = help;
@@ -516,15 +559,20 @@ ui.probe.onclick = async () => {
   formatStatus();
   updateControls();
   try {
-    const result = await request("probe", { url: source.url, tabId, choice: ui.format.value || ui.preset.value });
+    const result = await request("probe", { url: source.url, alternateUrl: source.alternateUrl, tabId, pageUrl: tabUrl,
+      choice: ui.format.value || ui.preset.value });
     if (id !== probeSequence)
       return;
+    if (result.url && sources.some(item => item.url === result.url))
+      chooseSource(result.url);
     formats = result.formats;
+    genericFormats = result.generic === true;
     updateFormats();
+    updateControls();
     formatStatus(formats.length ? "" : "No formats found. You can still use a preset.");
   } catch (error) {
     if (id === probeSequence)
-      formatStatus([error.message, authenticationHelp(error.message)].filter(Boolean).join(" "), true);
+      formatStatus([error.message, sourceFailureHelp(error.failure) || authenticationHelp(error.message)].filter(Boolean).join(" "), true);
   } finally {
     if (id === probeSequence) {
       probing = false;
@@ -539,8 +587,9 @@ ui.download.onclick = async () => {
   starting = true;
   updateControls();
   try {
-    await request("download", { url: source.url, title: source.title, choice: ui.format.value || ui.preset.value,
-      tabId });
+    await request("download", { url: source.url, alternateUrl: source.alternateUrl, title: source.title, mediaKey: source.mediaKey,
+      choice: ui.format.value || ui.preset.value, generic: Boolean(ui.format.value) && genericFormats,
+      tabId, pageUrl: tabUrl });
     message();
   } catch (error) {
     message([error.message, authenticationHelp(error.message)].filter(Boolean).join(" "), true);
@@ -727,6 +776,7 @@ request("status").then(status => {
   hostOnline = true;
   advancedPresets = status.codecPresets === true && status.ffmpeg === true;
   downloadActions = status.downloadActions === true;
+  originalDownloads = status.originalDownloads === true;
   supportsCookies = status.browserCookies === true;
   updateSupported = status.updateSupported === true;
   updateSource = status.updateFeed ?? "";
@@ -743,7 +793,7 @@ request("status").then(status => {
   if (!status.ffmpeg)
     message("FFmpeg was not detected. Run the installer to enable editing and additional codec presets.", true);
   renderJobs(status.jobs);
-  updatePresets();
+  updatePresets(true);
   refreshCookieStatus();
 }).catch(error => {
   updateControls();

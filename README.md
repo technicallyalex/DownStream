@@ -18,6 +18,8 @@ Example thumbnail courtesy of NASA Johnson Space Center. [The Blue Marble](https
 2. Open **Options** and choose a preset, or select **Check formats** to see the available resolutions, frame rates, codecs, and file types.
 3. Select **Download video**. When it finishes, you can play the file or open its folder.
 
+When DownStream detects a direct file, **Original file** saves it as delivered, even if the filename has an unfamiliar extension or none at all. Use **Download file** to save it, or choose a different preset under **Options**.
+
 The **Source codecs** presets keep the original video codec. Choose H.264 with AAC in MP4, or H.265, AV1, or VP9 with audio in MKV. The **Video editing** preset converts video to ProRes 422 in MOV and saves PCM audio when available. The **Quality presets** let you set a resolution limit from 360p to 4K.
 
 ## Install on Windows
@@ -59,6 +61,7 @@ The script removes the companion registrations, managed browser extension files,
 ## Troubleshooting downloads
 
 - If a codec is unavailable, choose **Best available** or select a different format.
+- If a download fails because its link or a segment is unavailable, use **Refresh source and retry**. If you picked an exact format, use **Refresh formats** and choose again. Restart playback and rescan if the source is still unavailable.
 - If a video is missing, turn on **Stream detection** in **Settings**, then restart playback and rescan. This can find direct downloads and unprotected HLS or DASH streams. DownStream keeps detected links in the browser session and skips network detection in private windows.
 - If a site requires sign-in, turn on **Use browser cookies on supported sites** and grant access for that site if prompted. DownStream uses matching cookies for format checks and downloads on the same HTTPS site. The companion removes its temporary cookie file after each operation.
 - You can close the popup while a download runs. Keep the browser open until the queue finishes. When given a playlist link, DownStream downloads the first video. DownStream supports downloadable streams without DRM.

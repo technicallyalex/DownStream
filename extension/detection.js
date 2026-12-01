@@ -25,19 +25,23 @@ function cookieScope(source, page) {
 
 function mediaKind(value, headers = []) {
   const url = new URL(value);
-  const type = headers.find(header => header.name.toLowerCase() === "content-type")
-    ?.value?.split(";")[0].trim().toLowerCase() ?? "";
+  const type = mediaContentType(headers);
   if (/\.m3u8$/i.test(url.pathname) || /^(application|audio)\/(vnd\.apple\.mpegurl|x-mpegurl|mpegurl)$/.test(type))
     return "HLS";
   if (/\.mpd$/i.test(url.pathname) || type === "application/dash+xml")
     return "DASH";
   if (/\.(m4s|ts|cmfv|cmfa|isma|ismv|aac)$/i.test(url.pathname) ||
-      ["video/mp2t", "video/iso.segment", "video/quicktime"].includes(type) && !/\.(mov|mp4)$/i.test(url.pathname))
+      ["video/mp2t", "video/iso.segment", "audio/iso.segment"].includes(type))
     return null;
   if (/\.(mp4|webm|m4v|mov|ogv)$/i.test(url.pathname) ||
-      /^(video|audio)\/(mp4|webm|ogg|x-m4v)$/.test(type))
+      /^(video|audio)\//.test(type))
     return "Media";
   return null;
+}
+
+function mediaContentType(headers) {
+  return headers.find(header => header.name.toLowerCase() === "content-type")
+    ?.value?.split(";")[0].trim().toLowerCase() ?? "";
 }
 
 function youtubeVideoId(value) {
@@ -54,16 +58,32 @@ function youtubeVideoId(value) {
 
 function youtubeVideo(page, inspection, tabTitle) {
   const id = youtubeVideoId(page);
-  if (!id)
+  if (!id || youtubeVideoId(inspection?.url) !== id)
     return null;
-  const info = youtubeVideoId(inspection?.url) === id ? inspection.youtube : null;
+  const info = inspection.youtube;
   const heading = info?.id === id && info.heading?.trim();
   const metadataTitle = youtubeVideoId(info?.metadataUrl) === id && info.metadataTitle?.trim();
+  if (info?.id !== id && youtubeVideoId(info?.metadataUrl) !== id && !inspection.videos?.length)
+    return null;
   const browserTitle = (tabTitle ?? "").replace(/^\(\d+\+?\)\s+/, "").replace(/\s+- YouTube\s*$/i, "").trim();
   return {
     title: heading || metadataTitle || browserTitle,
     preview: { url: "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg", label: "YouTube thumbnail" }
   };
+}
+
+function sourceIdentity(candidate) {
+  if (candidate.mediaKey)
+    return candidate.mediaKey;
+  const url = new URL(candidate.url);
+  // Only discard fields that belong to a recognized signature scheme.
+  for (const prefix of ["X-Amz-", "X-Goog-"]) {
+    if (!url.searchParams.has(prefix + "Signature"))
+      continue;
+    for (const field of ["Algorithm", "Credential", "Date", "Expires", "SignedHeaders", "Signature", "Security-Token"])
+      url.searchParams.delete(prefix + field);
+  }
+  return url.href;
 }
 
 // Serialized by scripting.executeScript and run in the extension's isolated world.
@@ -84,7 +104,7 @@ function inspectPlayers() {
       : [...document.querySelectorAll("shreddit-player")];
     // An unrelated recommendation can have its own player on the same page.
     const player = players.length === 1 && (post || !players[0].closest("shreddit-post")) ? players[0] : null;
-    if (!post && !player)
+    if (!player && !post?.getAttribute("content-href")?.startsWith("https://v.redd.it/"))
       return null;
 
     const urls = new Set();
@@ -129,6 +149,7 @@ function inspectPlayers() {
     streams.sort((a, b) => Number(new URL(b).pathname.endsWith(".mpd")) - Number(new URL(a).pathname.endsWith(".mpd")));
     const video = player?.shadowRoot?.querySelector("video") ?? player?.querySelector("video");
     return {
+      mediaId,
       streams,
       poster: video?.poster || player?.getAttribute("poster") || player?.getAttribute("preview"),
       frame: video ? snapshot(video) : null
@@ -162,12 +183,22 @@ function inspectPlayers() {
     }
   }
 
-  const players = videos.map(video => ({
-    video,
-    playing: !video.paused && !video.ended
-  })).sort((a, b) => Number(b.playing) - Number(a.playing));
-  const videoMetadata = document.querySelector('meta[property="og:video"], meta[property="og:video:url"], meta[name="twitter:player"]');
-  const pagePoster = (videoMetadata || videos.length === 1) &&
+  const players = videos.flatMap(video => {
+    const url = video.currentSrc || (video.getAttribute("src")?.trim() && video.src)
+      || video.querySelector('source[src]:not([src=""])')?.src;
+    const playing = !video.paused && !video.ended;
+    if (!url || video.error || !video.getClientRects().length ||
+        getComputedStyle(video).visibility !== "visible" ||
+        (video.checkVisibility && !video.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) ||
+        (!video.controls && (video.closest("a[href]") || ((video.loop || video.autoplay || playing) && video.muted))))
+      return [];
+    return [{ video, url, playing }];
+  }).sort((a, b) => Number(b.playing) - Number(a.playing));
+  const videoMetadata = document.querySelector('meta[property="og:video:secure_url"], meta[property="og:video:url"], meta[property="og:video"]')?.content;
+  const canonical = document.querySelector('meta[property="og:url"]')?.content;
+  const pageVideo = /^video(?:\.|$)/i.test(document.querySelector('meta[property="og:type"]')?.content ?? "") &&
+    (!canonical || canonical === location.href) ? videoMetadata : null;
+  const pagePoster = (pageVideo || players.length === 1) &&
     document.querySelector('meta[property="og:image"], meta[name="twitter:image"]')?.content;
   let youtube;
   if (["www.youtube.com", "youtube.com", "m.youtube.com"].includes(location.hostname)) {
@@ -181,25 +212,35 @@ function inspectPlayers() {
   }
   // Resource Timing can expose a manifest URL to its own document even when
   // the player uses a blob URL and the manifest is hosted on a CDN.
-  const manifests = performance.getEntriesByType("resource").reverse()
-    .filter(entry => /^https?:\/\/[^?#]+\.(?:m3u8|mpd)(?:[?#]|$)/i.test(entry.name))
+  const resources = performance.getEntriesByType("resource").reverse();
+  const manifests = resources
+    .filter(entry => !(entry.responseStatus >= 400) &&
+      /^https?:\/\/[^?#]+\.(?:m3u8|mpd)(?:[?#]|$)/i.test(entry.name))
     .slice(0, 20)
     .map(entry => entry.name);
+  const progressiveResources = videos.length === 1 && players[0]?.url.startsWith("blob:")
+    ? resources.filter(entry => !(entry.responseStatus >= 400) &&
+        ["video", "fetch", "xmlhttprequest"].includes(entry.initiatorType))
+      .slice(0, 60).map(entry => entry.name)
+    : [];
   return {
     url: location.href,
+    contentType: document.contentType,
     title: document.title.trim().slice(0, 180),
     manifests,
+    progressiveResources,
+    pageVideo,
     pagePoster,
     youtube,
     reddit: redditPlayer(manifests),
-    videos: players.map(({ video, playing }) => ({
-      url: video.currentSrc || video.src || video.querySelector("source[src]")?.src,
+    videos: players.map(({ video, url, playing }) => ({
+      url,
       playing,
       poster: video.poster,
       title: (video.getAttribute("title") || video.getAttribute("aria-label") ||
         video.closest("figure")?.querySelector("figcaption")?.textContent || "").trim().slice(0, 180),
       frame: snapshot(video)
-    })).filter(video => video.url || video.poster || video.frame)
+    }))
   };
 }
 
@@ -218,19 +259,4 @@ function mediaDirectory(value) {
   const url = new URL(source);
   const directory = url.pathname.slice(0, url.pathname.lastIndexOf("/") + 1);
   return directory.length > 1 ? url.origin + directory : null;
-}
-
-function manifestPreview(manifest, inspection) {
-  const videos = inspection?.videos ?? [];
-  const directory = mediaDirectory(manifest);
-  const matches = videos.filter(video => sourceUrl(video.url) === manifest);
-  if (matches.length === 1)
-    return videoPreview(matches[0]);
-  if (videos.length === 1 && videos[0].url?.startsWith("blob:")) {
-    const related = (inspection.manifests ?? []).every(value => sourceUrl(value) === manifest ||
-      (directory && mediaDirectory(value) === directory));
-    if (related)
-      return videoPreview(videos[0]);
-  }
-  return null;
 }

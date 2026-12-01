@@ -16,17 +16,32 @@ internal static class Host
     private sealed class Job
     {
         public string Id = Guid.NewGuid().ToString("N");
-        public string Url, Title, Choice, State = "queued", Percent, Speed, Eta, Path, Error, Cookies;
-        public bool UseConfig;
+        public string Url, Title, Choice, State = "queued", Percent, Speed, Eta, Path, Error;
+        public MediaSource[] Sources;
+        public bool UseConfig, Refresh, Generic;
+        public string Failure;
         public DateTime LastProgress;
         public readonly CancellationTokenSource Cancel = new CancellationTokenSource();
 
         public object View()
         {
             return new { id = Id, title = Title, state = State, percent = Percent,
-                speed = Speed, eta = Eta, path = Path, error = Error,
-                source = new Uri(Url).DnsSafeHost, playable = State == "completed" && IsPlayable(Path) };
+                speed = Speed, eta = Eta, path = Path, error = Error, failure = Failure,
+                source = new Uri(Url).DnsSafeHost, playable = State == "completed" && IsPlayable(Path),
+                exactFormat = IsExactFormat(Choice) };
         }
+    }
+
+    private sealed class MediaSource
+    {
+        public string Url, Cookies, Referrer;
+    }
+
+    private sealed class MediaAttempt
+    {
+        public string Url, Error;
+        public int Exit;
+        public bool MissingHttp, Generic;
     }
 
     private static readonly object Gate = new object();
@@ -36,6 +51,9 @@ internal static class Host
     private static readonly Stream Input = Console.OpenStandardInput();
     private static readonly Stream Output = Console.OpenStandardOutput();
     private static readonly Regex FormatId = new Regex(@"\A[a-zA-Z0-9_.-]{1,80}\z");
+    private static readonly Regex MissingHttp = new Regex(@"\bHTTP(?:\s+(?:Error|status))?[\s:]+(?:404|410)\b", RegexOptions.IgnoreCase);
+    private static readonly Regex MissingFragment = new Regex(@"\bfragment\s+\d+\s+(?:not found|unavailable)\b", RegexOptions.IgnoreCase);
+    private static readonly Regex UndetectedMedia = new Regex(@"\b(?:unsupported URL|no video (?:could be |was )?found|no video formats found)\b", RegexOptions.IgnoreCase);
     private static readonly Regex HttpText = new Regex(@"https?://[^\s<>]+", RegexOptions.IgnoreCase);
     private static readonly HashSet<string> PlayableExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
         ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".avi", ".flv", ".wmv", ".ts", ".m2ts", ".mpg", ".mpeg",
@@ -125,7 +143,7 @@ internal static class Host
                 {
                     case "status":
                         Reply(id, new { folder, installerPath, hasConfig = File.Exists(config), ffmpeg = File.Exists(ffmpeg), browserCookies = true, downloadActions = true,
-                            codecPresets = true, updateSupported = true, updateFeed = Updater.GetFeed(),
+                            codecPresets = true, originalDownloads = true, updateSupported = true, updateFeed = Updater.GetFeed(),
                             chromiumVersion = Updater.InstalledChromiumVersion(settings),
                             jobs = Jobs.Select(item => item.View()).ToArray() });
                         break;
@@ -148,12 +166,11 @@ internal static class Host
                     case "probe":
                         if (updating)
                             throw new InvalidOperationException("DownStream is installing an update.");
-                        var target = VideoUrl(request);
                         if (probes >= 2)
                             throw new InvalidOperationException("Two format checks are already running. Try again shortly.");
-                        var probeCookies = ReadCookies(request, target);
+                        var probeSources = ReadSources(request, true);
                         probes++;
-                        Task.Run(() => Probe(id, target, probeCookies));
+                        Task.Run(() => Probe(id, probeSources));
                         break;
                     case "download":
                         if (updating)
@@ -162,9 +179,12 @@ internal static class Host
                             Url = VideoUrl(request),
                             Title = ShortText(Read(request, "title"), 180),
                             Choice = Read(request, "choice"),
-                            UseConfig = Read(request, "choice") == "local"
+                            UseConfig = Read(request, "choice") == "local",
+                            Refresh = request.ContainsKey("refresh") && Object.Equals(request["refresh"], true),
+                            Generic = request.ContainsKey("generic") && Object.Equals(request["generic"], true)
                         };
-                        FormatSelector(job.Choice);
+                        if (job.Choice != "original")
+                            FormatSelector(job.Choice);
                         if (job.Choice == "edit-prores" && !File.Exists(ffmpeg))
                             throw new InvalidOperationException("The ProRes editing preset requires FFmpeg. Run the DownStream installer to set it up.");
                         if (job.UseConfig && !File.Exists(config))
@@ -176,7 +196,7 @@ internal static class Host
                         if (Jobs.Any(item => item.Url == job.Url && item.Choice == job.Choice &&
                                 (item.State == "queued" || item.State == "running")))
                             throw new InvalidOperationException("That download is already queued.");
-                        job.Cookies = ReadCookies(request, job.Url);
+                        job.Sources = ReadSources(request, job.Choice != "original" && !IsExactFormat(job.Choice) && !job.UseConfig);
                         Jobs.Insert(0, job);
                         for (int index = Jobs.Count - 1; index >= 20; index--)
                             if (Jobs[index].State != "running" && Jobs[index].State != "queued")
@@ -192,7 +212,7 @@ internal static class Host
                         if (itemToCancel.State == "queued")
                         {
                             itemToCancel.State = "canceled";
-                            itemToCancel.Cookies = null;
+                            itemToCancel.Sources = null;
                         }
                         if (itemToCancel.State == "running")
                             itemToCancel.Cancel.Cancel();
@@ -287,20 +307,19 @@ internal static class Host
         Task.Run(() => Download(job));
     }
 
-    private static void Probe(string id, string url, string cookies)
+    private static void Probe(string id, MediaSource[] sources)
     {
         var output = new StringBuilder();
-        var error = "";
         try
         {
             var args = BaseArguments(false);
-            args.AddRange(new[] { "--skip-download", "--dump-single-json", "--no-progress", "--", url });
-            var exit = Run(args, line => {
+            args.AddRange(new[] { "--skip-download", "--dump-single-json", "--no-progress" });
+            var attempt = RunWithSourceFallback(args, sources, () => output.Clear(), line => {
                 if (output.Length < 12 * 1024 * 1024)
                     output.AppendLine(line);
-            }, line => error = LastError(error, line), TimeSpan.FromSeconds(45), CancellationToken.None, cookies);
-            if (exit != 0)
-                throw new InvalidOperationException(error.Length > 0 ? error : "yt-dlp could not read formats for this source.");
+            }, TimeSpan.FromSeconds(45), CancellationToken.None);
+            if (attempt.Exit != 0)
+                throw new InvalidOperationException(attempt.Error.Length > 0 ? attempt.Error : "yt-dlp could not read formats for this source.");
 
             var metadata = Decode(output.ToString());
             object entries;
@@ -312,9 +331,10 @@ internal static class Host
                     throw new InvalidOperationException("No downloadable video was returned.");
             }
 
-            Reply(id, new { title = ShortText(Read(metadata, "title"), 180), formats = DescribeFormats(metadata) });
+            Reply(id, new { url = attempt.Url, generic = attempt.Generic,
+                title = ShortText(Read(metadata, "title"), 180), formats = DescribeFormats(metadata) });
         }
-        catch (Exception ex) { Fail(id, ex.Message); }
+        catch (Exception ex) { Fail(id, MediaError(ex.Message), MediaFailure(ex.Message)); }
         finally
         {
             lock (Gate)
@@ -411,11 +431,23 @@ internal static class Host
     {
         var error = "";
         var state = "failed";
+        var missingHttp = false;
         var editing = job.Choice == "edit-prores";
         string staging = null;
         try
         {
             Directory.CreateDirectory(folder);
+            var sources = job.Sources;
+            job.Sources = null;
+            if (job.Choice == "original")
+            {
+                var source = sources[0];
+                var path = OriginalDownload.Save(source.Url, source.Cookies, source.Referrer, folder, job.Title,
+                    job.Cancel.Token, percent => HandleProgress(job, "VD_PROGRESS " + percent + "|NA|NA"));
+                lock (Gate) job.Path = path;
+                state = "completed";
+                return;
+            }
             if (editing)
                 staging = Directory.CreateDirectory(Path.Combine(folder, ".ds-" + job.Id.Substring(0, 12))).FullName;
             var args = BaseArguments(job.UseConfig);
@@ -423,21 +455,20 @@ internal static class Host
                 "--progress-template", "download:VD_PROGRESS %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
                 "--progress-template", "postprocess:VD_PROCESSING",
                 "--print", "after_move:VD_PATH %(filepath)j", "--paths", staging ?? folder,
-                "--output", OutputTemplate(job), "--no-overwrites", "--windows-filenames" });
+                "--output", OutputTemplate(job), "--no-overwrites", "--windows-filenames", "--abort-on-unavailable-fragments" });
+            if (job.Refresh)
+                args.AddRange(new[] { "--check-formats", "--no-continue" });
             var selector = FormatSelector(job.Choice);
             if (selector != null)
                 args.AddRange(new[] { "--format", selector });
             ApplyPresetOutput(job.Choice, args);
-            args.AddRange(new[] { "--", job.Url });
-            var cookies = job.Cookies;
-            job.Cookies = null;
-            int code = Run(args, line => HandleProgress(job, line), line => {
-                if (line.StartsWith("VD_")) HandleProgress(job, line);
-                else error = LastError(error, line);
-            }, Timeout.InfiniteTimeSpan, job.Cancel.Token, cookies);
+            var attempt = RunWithSourceFallback(args, sources, null, line => HandleProgress(job, line),
+                Timeout.InfiniteTimeSpan, job.Cancel.Token, IsExactFormat(job.Choice), job.Generic);
+            error = attempt.Error;
+            missingHttp = attempt.MissingHttp;
             if (job.Cancel.IsCancellationRequested)
                 state = "canceled";
-            else if (code == 0 && job.Path != null && File.Exists(job.Path))
+            else if (attempt.Exit == 0 && job.Path != null && File.Exists(job.Path))
             {
                 if (editing)
                 {
@@ -450,7 +481,13 @@ internal static class Host
                 error = "yt-dlp did not report a completed file.";
         }
         catch (OperationCanceledException) { state = "canceled"; }
-        catch (Exception ex) { error = ex.Message; }
+        catch (Exception ex)
+        {
+            if (job.Cancel.IsCancellationRequested)
+                state = "canceled";
+            else
+                error = ex.Message;
+        }
         finally
         {
             if (staging != null)
@@ -459,7 +496,11 @@ internal static class Host
             {
                 if (editing && state != "completed") job.Path = null;
                 job.State = state;
-                job.Error = state == "failed" ? Sanitize(PresetError(job.Choice, error)) : null;
+                job.Error = state == "failed" ? Sanitize(MediaError(PresetError(job.Choice, error))) : null;
+                if (state == "failed")
+                    job.Failure = MediaFailure(error) ?? (job.Refresh && missingHttp &&
+                        error.IndexOf("Requested format is not available", StringComparison.OrdinalIgnoreCase) >= 0
+                            ? "source-unavailable" : null);
                 downloading = false;
                 Monitor.PulseAll(Gate);
                 Publish();
@@ -542,8 +583,9 @@ internal static class Host
         var args = new List<string> { "--ignore-config" };
         if (useConfig)
             args.AddRange(new[] { "--config-locations", config });
+        // Let generic extraction handle sites covered by refusal-only extractors.
         args.AddRange(new[] { "--no-playlist", "--playlist-items", "1", "--no-color", "--encoding", "utf-8",
-            "--socket-timeout", "15", "--no-update" });
+            "--socket-timeout", "15", "--no-update", "--use-extractors", "default,-piracy,-liability" });
         if (File.Exists(ffmpeg))
             args.AddRange(new[] { "--ffmpeg-location", ffmpeg });
         if (File.Exists(deno))
@@ -551,6 +593,62 @@ internal static class Host
         if (Path.IsPathRooted(cache))
             args.AddRange(new[] { "--cache-dir", Path.Combine(cache, "yt-dlp") });
         return args;
+    }
+
+    private static string MediaFailure(string error)
+    {
+        if (MissingFragment.IsMatch(error)) return "fragment-unavailable";
+        if (MissingHttp.IsMatch(error)) return "source-unavailable";
+        if (UndetectedMedia.IsMatch(error) && !Regex.IsMatch(error, @"\bDRM\b", RegexOptions.IgnoreCase))
+            return "media-undetected";
+        return null;
+    }
+
+    private static string MediaError(string error)
+    {
+        return MediaFailure(error) == "media-undetected"
+            ? "DownStream couldn't find a downloadable video in the available sources." : error;
+    }
+
+    private static MediaAttempt RunWithSourceFallback(List<string> args, MediaSource[] sources, Action reset,
+        Action<string> output, TimeSpan limit, CancellationToken token, bool exact = false, bool genericOnly = false)
+    {
+        var elapsed = Stopwatch.StartNew();
+        MediaAttempt result = null;
+        var extractorChoices = genericOnly ? new[] { true } : exact ? new[] { false } : new[] { false, true };
+        foreach (var source in sources)
+        {
+            // Try the normal extractor first, then generic detection before changing sources.
+            foreach (bool generic in extractorChoices)
+            {
+                var remaining = limit == Timeout.InfiniteTimeSpan ? limit : limit - elapsed.Elapsed;
+                if (limit != Timeout.InfiniteTimeSpan && remaining <= TimeSpan.Zero)
+                    throw new TimeoutException("The format check timed out.");
+                if (reset != null) reset();
+                var attempt = new MediaAttempt { Url = source.Url, Error = "", Generic = generic };
+                var command = new List<string>(args);
+                if (generic) command.AddRange(new[] { "--use-extractors", "generic" });
+                if (source.Referrer != null) command.AddRange(new[] { "--referer", source.Referrer });
+                command.AddRange(new[] { "--", source.Url });
+                bool transferStarted = false;
+                Action<string> progress = line => {
+                    if (line.StartsWith("VD_", StringComparison.Ordinal)) transferStarted = true;
+                    output(line);
+                };
+                attempt.Exit = Run(command, progress, line => {
+                    if (line.StartsWith("VD_", StringComparison.Ordinal)) progress(line);
+                    else
+                    {
+                        attempt.MissingHttp |= MissingHttp.IsMatch(line);
+                        attempt.Error = LastError(attempt.Error, line);
+                    }
+                }, remaining, token, source.Cookies);
+                result = attempt;
+                if (attempt.Exit == 0 || transferStarted || MediaFailure(attempt.Error) != "media-undetected")
+                    return attempt;
+            }
+        }
+        return result;
     }
 
     private static string OutputTemplate(Job job)
@@ -730,6 +828,34 @@ internal static class Host
         return request.TryGetValue("cookies", out cookies) ? SiteCookies.Serialize(cookies, url) : null;
     }
 
+    private static bool IsExactFormat(string choice)
+    {
+        return choice.StartsWith("format:", StringComparison.Ordinal) || choice.StartsWith("video:", StringComparison.Ordinal);
+    }
+
+    private static MediaSource[] ReadSources(Dictionary<string, object> request, bool allowAlternate)
+    {
+        var url = VideoUrl(request);
+        var primary = new MediaSource { Url = url, Cookies = ReadCookies(request, url), Referrer = ReadReferrer(request) };
+        object value;
+        var alternate = allowAlternate && request.TryGetValue("alternate", out value) ? value as Dictionary<string, object> : null;
+        if (alternate == null) return new[] { primary };
+        var alternateUrl = VideoUrl(alternate);
+        if (String.Equals(url, alternateUrl, StringComparison.Ordinal)) return new[] { primary };
+        return new[] { primary, new MediaSource { Url = alternateUrl, Cookies = ReadCookies(alternate, alternateUrl),
+            Referrer = ReadReferrer(alternate) } };
+    }
+
+    private static string ReadReferrer(Dictionary<string, object> request)
+    {
+        var value = Read(request, "referrer");
+        Uri uri;
+        if (value.Length > 8192 || value.Any(char.IsControl) || !Uri.TryCreate(value, UriKind.Absolute, out uri) ||
+                (uri.Scheme != "http" && uri.Scheme != "https") || uri.Host.Length == 0 || uri.UserInfo.Length > 0)
+            return null;
+        return uri.GetLeftPart(UriPartial.Path);
+    }
+
     private static string Quote(string arg)
     {
         return "\"" + Regex.Replace(arg, "(\\\\\\\\*)(\"|$)", match =>
@@ -780,7 +906,7 @@ internal static class Host
 
     private static void Publish() { Send(new { type = "jobs", jobs = Jobs.Select(job => job.View()).ToArray() }); }
     private static void Reply(string id, object result) { Send(new { id, result }); }
-    private static void Fail(string id, string error) { Send(new { id, error = Sanitize(error) }); }
+    private static void Fail(string id, string error, string failure = null) { Send(new { id, error = Sanitize(error), failure }); }
 
     private static void Send(object message)
     {

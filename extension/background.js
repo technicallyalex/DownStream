@@ -8,6 +8,10 @@ const host = "com.streamdock.downloader";
 const themeDocument = "theme.html";
 const sites = { origins: ["http://*/*", "https://*/*"] };
 const observed = new Map();
+const requestReferrers = new Map();
+const mediaRequests = { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other"] };
+const downloadSources = new Map();
+const refreshing = new Set();
 const pending = new Map();
 const ready = api.storage.session.get(null).then(values => {
   for (const [key, entries] of Object.entries(values)) {
@@ -33,7 +37,7 @@ function local(action, fields = {}) {
       clearTimeout(request.timeout);
       pending.delete(message.id);
       if (message.error)
-        request.reject(new Error(message.error));
+        request.reject(Object.assign(new Error(message.error), { failure: message.failure }));
       else
         request.resolve(message.result);
     });
@@ -41,6 +45,7 @@ function local(action, fields = {}) {
       if (nativePort !== port)
         return;
       nativePort = undefined;
+      downloadSources.clear();
       const detail = port.error?.message ?? api.runtime.lastError?.message;
       const reason = "Windows companion disconnected. Check that the installer registered this browser."
         + (detail ? " " + detail : "");
@@ -69,32 +74,65 @@ function local(action, fields = {}) {
   });
 }
 
+function rememberReferrer(details) {
+  requestReferrers.delete(details.requestId);
+  if (details.tabId < 0 || details.incognito)
+    return;
+  const value = sourceUrl(details.requestHeaders?.find(header => header.name.toLowerCase() === "referer")?.value);
+  if (!value)
+    return;
+  const referrer = new URL(value);
+  referrer.search = "";
+  referrer.hash = "";
+  requestReferrers.set(details.requestId, {
+    referrer: referrer.href, tabId: details.tabId, frameId: details.frameId,
+    url: details.url, time: details.timeStamp
+  });
+  if (requestReferrers.size > 256)
+    requestReferrers.delete(requestReferrers.keys().next().value);
+}
+
 async function rememberMedia(details) {
-  if (details.tabId < 0 || details.incognito || details.statusCode >= 400)
+  const request = requestReferrers.get(details.requestId);
+  requestReferrers.delete(details.requestId);
+  if (details.tabId < 0 || details.incognito || details.statusCode < 200 || details.statusCode >= 300)
     return;
   const url = sourceUrl(details.url);
   if (!url)
     return;
-  const kind = mediaKind(url, details.responseHeaders);
+  const headers = details.responseHeaders ?? [];
+  const type = mediaContentType(headers);
+  const detectedKind = mediaKind(url, headers);
+  const segment = /\.(m4s|ts|cmfv|cmfa|isma|ismv|aac)$/i.test(new URL(url).pathname) ||
+    /^(video\/mp2t|(?:video|audio)\/iso\.segment)$/.test(type);
+  const kind = detectedKind ?? (!segment && details.type === "media" &&
+    (!type || type === "application/octet-stream") ? "Media" : null);
   if (!kind)
     return;
   await ready;
   const items = observed.get(details.tabId) ?? [];
-  if (items.some(item => item.url === url))
-    return;
-  const entries = [{ url, kind }, ...items].slice(0, 30);
+  const referrer = request?.url === details.url && request.tabId === details.tabId &&
+    request.frameId === details.frameId && details.timeStamp - request.time <= 120000 ? request.referrer : undefined;
+  const progressive = kind === "Media" && (type.startsWith("video/") || details.type === "media");
+  const entries = [{ url, kind, frameId: details.frameId, documentId: details.documentId, progressive, referrer },
+    ...items.filter(item => item.url !== url || item.frameId !== details.frameId)].slice(0, 30);
   observed.set(details.tabId, entries);
   await api.storage.session.set({ ["sources:" + details.tabId]: entries });
 }
 
+const requestHeaderOptions = api.runtime.getManifest().background?.service_worker
+  ? ["requestHeaders", "extraHeaders"] : ["requestHeaders"];
+api.webRequest.onSendHeaders.addListener(rememberReferrer, mediaRequests, requestHeaderOptions);
 api.webRequest.onHeadersReceived.addListener(
   details => { rememberMedia(details).catch(() => {}); },
-  { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other"] },
+  mediaRequests,
   ["responseHeaders"]
 );
 
 async function clearTab(id) {
   await ready;
+  for (const [requestId, request] of requestReferrers)
+    if (request.tabId === id) requestReferrers.delete(requestId);
   observed.delete(id);
   await api.storage.session.remove("sources:" + id);
 }
@@ -109,6 +147,7 @@ api.permissions.onRemoved.addListener(() => {
     if (allowed)
       return;
     await ready;
+    requestReferrers.clear();
     const keys = [...observed.keys()].map(id => "sources:" + id);
     observed.clear();
     if (keys.length)
@@ -129,57 +168,94 @@ async function scan(tabId, pageUrl, title) {
   const main = frames?.find(frame => frame.frameId === 0)?.result;
   const youtube = youtubeVideo(page, main, title);
   if (youtube)
-    return { candidates: [{ url: page, label: "Current page", ...youtube }], network };
+    return { candidates: [{ url: page, label: "Current page", mediaKey: "youtube:" + youtubeVideoId(page), ...youtube }], network };
 
+  const observations = network ? observed.get(tabId) ?? [] : [];
   const candidates = new Map();
-  function add(value, label, preview = null, videoTitle = "") {
+  function add(value, label, preview = null, videoTitle = "", mediaKey = null, group = mediaKey, direct = false) {
     const url = sourceUrl(value);
     if (!url)
       return;
     const candidate = candidates.get(url);
-    if (!candidate)
-      candidates.set(url, { url, label, title: videoTitle, preview });
-    else if (!candidate.preview)
-      candidate.preview = preview;
+    const kind = mediaKind(url);
+    const original = direct && kind !== "HLS" && kind !== "DASH" &&
+      !observations.some(item => item.url === url && (item.kind === "HLS" || item.kind === "DASH"));
+    if (!candidate) {
+      candidates.set(url, { url, label, title: videoTitle, preview, mediaKey, group, original });
+    } else {
+      candidate.preview ||= preview;
+      candidate.original ||= original;
+    }
   }
 
   const videos = (frames ?? []).flatMap(frame => (frame.result?.videos ?? []).map(video => ({
-    ...video, title: video.title || (frame.frameId !== 0 ? frame.result.title : "")
+    ...video, title: video.title || (frame.frameId !== 0 ? frame.result.title : ""),
+    group: frame.result.videos.length === 1 ? "frame:" + frame.frameId : null
   })));
   const mainVideos = main?.videos ?? [];
   const pagePoster = sourceUrl(main?.pagePoster);
+  const pageVideo = sourceUrl(main?.pageVideo);
+  const redditKey = main?.reddit ? "reddit:" + main.reddit.mediaId : null;
   if (main?.reddit) {
     const preview = videoPreview(main.reddit) || (pagePoster ? { url: pagePoster, label: "Page thumbnail" } : null);
     for (const stream of main.reddit.streams) {
       const url = sourceUrl(stream);
       const kind = url && mediaKind(url);
       if ((kind === "DASH" || kind === "HLS") && new URL(url).origin === "https://v.redd.it")
-        add(url, "Reddit video (" + kind + ")", preview, title);
+        add(url, "Reddit video (" + kind + ")", preview, title, redditKey);
     }
   }
-  videos.filter(video => video.playing).forEach(video => add(video.url, "Now playing", videoPreview(video), video.title));
-  add(page, "Current page", (mainVideos.length === 1 && videoPreview(mainVideos[0])) ||
-    (pagePoster ? { url: pagePoster, label: "Page thumbnail" } : null), title);
-  videos.filter(video => !video.playing).forEach(video => add(video.url, "Video player", videoPreview(video), video.title));
+  videos.filter(video => video.playing).forEach(video => add(video.url, "Now playing", videoPreview(video), video.title, null, video.group, true));
+  if (/^(video\/|(?:application|audio)\/(?:vnd\.apple\.mpegurl|x-mpegurl|mpegurl|dash\+xml)$)/i.test(main?.contentType ?? ""))
+    add(page, "Direct video", null, title, null, null, /^video\//i.test(main.contentType));
+  videos.filter(video => !video.playing).forEach(video => add(video.url, "Video player", videoPreview(video), video.title, null, video.group, true));
   for (const frame of frames ?? []) {
-    for (const value of frame.result?.manifests ?? []) {
-      const url = sourceUrl(value);
-      const kind = url && mediaKind(url);
-      if (kind === "HLS" || kind === "DASH")
-        add(url, kind + " detected", manifestPreview(url, frame.result));
+    const players = frame.result?.videos ?? [];
+    if (players.length !== 1)
+      continue;
+    const [player] = players;
+    const preview = videoPreview(player);
+    const group = "frame:" + frame.frameId;
+    if (player.url?.startsWith("blob:")) {
+      const manifests = new Map();
+      for (const value of frame.result.manifests ?? []) {
+        const url = sourceUrl(value);
+        if (url) manifests.set(url, mediaKind(url));
+      }
+      const captured = observations.filter(item => item.frameId === frame.frameId &&
+        (!item.documentId || !frame.documentId || item.documentId === frame.documentId));
+      for (const { url, kind } of captured)
+        if (kind === "HLS" || kind === "DASH") manifests.set(url, kind);
+      const sources = [...manifests].filter(([, kind]) => kind === "HLS" || kind === "DASH");
+      const [first] = sources;
+      const directory = first && mediaDirectory(first[0]);
+      if (sources.length === 1 || (directory && sources.every(([url]) => mediaDirectory(url) === directory))) {
+        for (const [url, kind] of sources)
+          add(url, kind + " detected", preview, player.title, null, group);
+      }
+      if (!sources.length) {
+        const resources = new Set((frame.result.progressiveResources ?? []).map(sourceUrl));
+        const progressive = captured.filter(item => item.progressive && resources.has(item.url));
+        if (progressive.length === 1)
+          add(progressive[0].url, "Direct video detected", preview, player.title, null, group, true);
+      }
     }
+    if (network && frame.frameId !== 0)
+      add(frame.result.url, "Embedded player", preview, frame.result.title, null, group);
   }
-  if (network) {
-    const streams = observed.get(tabId) ?? [];
-    for (const stream of [...streams].sort((a, b) => Number(a.kind === "Media") - Number(b.kind === "Media")))
-      add(stream.url, stream.kind + " detected");
-    for (const frame of frames ?? []) {
-      if (frame.frameId !== 0 && frame.result?.videos?.length)
-        add(frame.result.url, "Embedded player",
-          frame.result.videos.length === 1 ? videoPreview(frame.result.videos[0]) : null, frame.result.title);
-    }
-  }
-  return { candidates: [...candidates.values()], network };
+  const pagePreview = (mainVideos.length === 1 && videoPreview(mainVideos[0])) ||
+    (pagePoster ? { url: pagePoster, label: "Page thumbnail" } : null);
+  const pageGroup = redditKey || (mainVideos.length === 1 && (!pageVideo || pageVideo === sourceUrl(mainVideos[0].url))
+    ? "frame:0" : mainVideos.length === 0 && pageVideo ? "page-video" : null);
+  if (pageVideo && mediaKind(pageVideo))
+    add(pageVideo, "Page video", pagePreview, title, null, pageGroup, mediaKind(pageVideo) === "Media");
+  if (redditKey || mainVideos.length === 1 || pageVideo)
+    add(page, "Current page", pagePreview, title, redditKey, pageGroup);
+  const entries = [...candidates.values()];
+  return { candidates: entries.map(({ group, ...candidate }) => ({
+    ...candidate,
+    alternateUrl: group ? entries.find(other => other.group === group && other.url !== candidate.url)?.url : undefined
+  })), network };
 }
 
 async function readSiteCookies(url, tabId) {
@@ -207,12 +283,79 @@ async function mediaRequest(action, message) {
   const fields = { url: sourceUrl(message.url), title: message.title, choice: message.choice };
   if (!fields.url)
     throw new Error("Rescan the tab to select a video source.");
+  const page = sourceUrl(message.pageUrl);
+  if (page) {
+    const tab = await api.tabs.get(message.tabId).catch(() => null);
+    if (!tab?.active || sourceUrl(tab.url) !== page)
+      throw new Error("The page changed. Rescan the tab before downloading.");
+  }
+  if (message.refresh === true)
+    fields.refresh = true;
+  if (action === "download" && message.generic === true && /^(?:format|video):/.test(fields.choice))
+    fields.generic = true;
   const cookies = await readSiteCookies(fields.url, message.tabId);
-  if (!cookies.length)
-    return local(action, fields);
-  if (new TextEncoder().encode(JSON.stringify(cookies)).length > 95000)
-    throw new Error("This site has too many cookies to pass to the downloader.");
-  return local(action, { ...fields, cookies });
+  if (cookies.length) {
+    fields.cookies = cookies;
+  }
+  const alternate = sourceUrl(message.alternateUrl);
+  if (page && alternate && alternate !== fields.url && fields.choice !== "original" &&
+      (action === "probe" || !/^(?:format|video):/.test(fields.choice))) {
+    fields.alternate = { url: alternate };
+    const alternateCookies = await readSiteCookies(alternate, message.tabId);
+    if (alternateCookies.length)
+      fields.alternate.cookies = alternateCookies;
+  }
+  if (page && await api.permissions.contains(sites)) {
+    await ready;
+    for (const source of [fields, fields.alternate].filter(Boolean)) {
+      const referrers = new Set((observed.get(message.tabId) ?? [])
+        .filter(item => item.url === source.url && item.referrer).map(item => item.referrer));
+      if (referrers.size === 1) [source.referrer] = referrers;
+    }
+  }
+  if (new TextEncoder().encode(JSON.stringify(fields)).length > 120000)
+    throw new Error("This site has too much session data to pass to the downloader.");
+  const result = await local(action, fields);
+  if (action === "download" && page) {
+    downloadSources.set(result.id, {
+      url: fields.url, choice: fields.choice, title: fields.title,
+      tabId: message.tabId, pageUrl: page, mediaKey: message.mediaKey
+    });
+    if (downloadSources.size > 20)
+      downloadSources.delete(downloadSources.keys().next().value);
+  }
+  return result;
+}
+
+async function refreshDownload(jobId) {
+  const previous = downloadSources.get(jobId);
+  if (!previous)
+    throw new Error("Reopen the video page and rescan to start a fresh download.");
+  if (refreshing.has(jobId))
+    throw new Error("This source is already being refreshed.");
+  refreshing.add(jobId);
+  try {
+    const tab = await api.tabs.get(previous.tabId).catch(() => null);
+    if (!tab?.active || sourceUrl(tab.url) !== previous.pageUrl)
+      throw new Error("Return to the original video tab and retry.");
+    const result = await scan(previous.tabId, tab.url, tab.title);
+    const matches = result.candidates.filter(candidate => (previous.choice !== "original" || candidate.original) &&
+      sourceIdentity(candidate) === sourceIdentity(previous));
+    // Prefer newly detected equivalents. A stable page or playlist can also be fetched again.
+    const source = matches.find(candidate => candidate.url !== previous.url) ?? matches[0];
+    if (!source)
+      throw new Error("The video source could not be refreshed. Restart playback and rescan the tab.");
+    const request = { ...previous, ...source, refresh: true };
+    if (/^(?:format|video):/.test(previous.choice)) {
+      const probe = await mediaRequest("probe", request);
+      return { ...result, url: probe.url ?? source.url, tabId: previous.tabId, pageUrl: previous.pageUrl,
+        generic: probe.generic, formats: probe.formats };
+    }
+    await mediaRequest("download", request);
+    return {};
+  } finally {
+    refreshing.delete(jobId);
+  }
 }
 
 api.runtime.onMessage.addListener((message, sender, respond) => {
@@ -230,6 +373,8 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
     result = scan(message.tabId, message.pageUrl, message.title);
   else if (action === "probe" || action === "download")
     result = mediaRequest(action, message);
+  else if (action === "refresh-download")
+    result = refreshDownload(message.jobId);
   else if (action === "update-check")
     result = checkForUpdates();
   else if (action === "update-feed")
@@ -249,7 +394,7 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
     result = local(action, message);
   else
     return false;
-  result.then(value => respond({ value }), error => respond({ error: error.message }));
+  result.then(value => respond({ value }), error => respond({ error: error.message, failure: error.failure }));
   return true;
 });
 
