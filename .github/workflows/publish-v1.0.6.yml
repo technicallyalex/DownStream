@@ -1,0 +1,65 @@
+name: Publish DownStream v1.0.6
+
+on:
+  push:
+    branches: ['codex/impeccable-release-v1.0.6']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-v1.0.6
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify packages
+        shell: pwsh
+        run: |
+          node --check extension/popup.js
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1 -OutputDirectory .\dist\release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $feed = Get-Content dist/release/DownStream-update.json -Raw | ConvertFrom-Json
+          if ($feed.version -ne '1.0.6') { throw 'Update feed version mismatch' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          if-no-files-found: error
+          path: |
+            dist/release/DownStream-1.0.6-Windows.zip
+            dist/release/DownStream-update.json
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+      - name: Verify and publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: v1.0.6
+          RELEASE_NOTES: "Clarifies Firefox and Chromium setup and labels explicit download formats."
+        run: |
+          set -euo pipefail
+          files=()
+          while IFS= read -r -d '' file; do
+            test -s "$file"
+            files+=("$file")
+          done < <(find packages -type f -print0 | sort -z)
+          test "${#files[@]}" -ge 2
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo 'Release already exists. Refusing to replace it.' >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" "${files[@]}" --target "$GITHUB_SHA" --draft --title "DownStream v1.0.6" --notes "$RELEASE_NOTES"
+          gh release edit "$RELEASE_TAG" --draft=false --latest
