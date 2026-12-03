@@ -24,9 +24,21 @@ The **Source codecs** presets keep the original video codec. Choose H.264 with A
 
 ## Install on Windows
 
-1. On x64 Windows 10 or 11, get the Windows ZIP from [Releases](https://github.com/technicallyalex/DownStream/releases) or [build it from source](#build-from-source), then extract it.
-2. Open PowerShell in the extracted folder. Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -Browser Vivaldi`, or select `Chrome`, `Edge`, or `Firefox`. Omitting `-Browser` registers all supported browsers. The first run needs internet access to download yt-dlp, FFmpeg, FFprobe, and Deno into `%LOCALAPPDATA%\StreamDock\tools`. Setup works per user and leaves Windows PATH alone.
-3. In Vivaldi, Chrome, or Edge, open `vivaldi://extensions`, `chrome://extensions`, or `edge://extensions`, turn on **Developer mode**, select **Load unpacked**, and use the Chromium extension path printed by setup. A fresh install uses `%LOCALAPPDATA%\StreamDock\extensions\chromium`. In Firefox, open `about:debugging#/runtime/this-firefox`, select **Load Temporary Add-on**, and use the Firefox manifest path printed by setup. Firefox's temporary add-on must be loaded again after restarting Firefox. A signed build is needed for persistent installation on release Firefox.
+Requires Windows 10 or 11 x64. Download and extract the Windows ZIP from [Releases](https://github.com/technicallyalex/DownStream/releases), or [build it from source](#build-from-source). The first run needs internet access to download yt-dlp, FFmpeg, FFprobe, and Deno. Setup runs per user and leaves Windows PATH alone.
+
+### Chrome, Edge, and Vivaldi
+
+1. Open PowerShell in the extracted folder. Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -Browser Chrome`. Use `Edge` or `Vivaldi` for those browsers. Omitting `-Browser` registers all supported browsers.
+2. Open `chrome://extensions`, `edge://extensions`, or `vivaldi://extensions`. Turn on **Developer mode**, select **Load unpacked**, and choose the Chromium extension folder printed by setup. A fresh install uses `%LOCALAPPDATA%\StreamDock\extensions\chromium`.
+
+### Firefox
+
+**Firefox loads this as a temporary add-on.** Repeat step 2 after each browser restart. Persistent installation on release Firefox requires a signed build.
+
+1. In PowerShell, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -Browser Firefox` from the extracted folder.
+2. Open `about:debugging#/runtime/this-firefox`, select **Load Temporary Add-on**, and open the Firefox manifest printed by setup.
+
+Open the extension and check that its footer says **Companion connected** before trying a download.
 
 Setup uses private copies of the tools by default and saves videos to your Windows Downloads folder. It preserves the registered download location and update feed when upgrading an existing install. You can pass `-YtDlp`, `-Ffmpeg`, or `-DownloadFolder`. See [Third-party notices](THIRD_PARTY_NOTICES.md) for the pinned builds, licenses, and source links.
 

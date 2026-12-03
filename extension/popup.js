@@ -98,7 +98,7 @@ function updateControls() {
     choice.disabled = scanning;
     choice.setAttribute("aria-pressed", String(selected));
     const detail = choice.querySelector(".source-format");
-    detail.textContent = selected ? format ?? "" : "";
+    detail.textContent = selected && format ? (ui.format.value ? `Download format: ${format}` : format) : "";
     detail.hidden = !detail.textContent;
   }
   const scope = cookieScope(selectedUrl, tabUrl);
